@@ -1,0 +1,21 @@
+# ---- Build output ----
+bin/
+obj/
+
+# ---- NuGet restored packages ----
+packages/
+
+# ---- IDE / editor ----
+.vs/
+*.user
+*.suo
+*.userprefs
+Thumbs.db
+Desktop.ini
+
+# ---- Logs ----
+*.log
+
+# ---- Local settings / secrets ----
+settings.ini
+*.local

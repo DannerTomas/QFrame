@@ -1,0 +1,13 @@
+FormatVersion=1
+Name=Demo
+AssemblyName=Demo
+Namespace=Demo
+OutputType=Console
+StartupFile=Program.cs
+
+[References]
+System
+System.Core
+
+[Files]
+Program.cs

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="1.0.0.0" name="QFrame.app"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <!-- NOTE: no dpiAware/dpiAwareness here on purpose. The process DPI
+       awareness is chosen at runtime by Program.ApplyDpiMode() according to
+       the user's HighDPI setting. Declaring it in the manifest would lock it
+       in before Main() runs and prevent "HighDPI off" from taking effect. -->
+</assembly>
