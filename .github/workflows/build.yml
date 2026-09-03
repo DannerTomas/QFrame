@@ -21,15 +21,14 @@ jobs:
       - name: Test
         run: .\build.ps1 -Tests
 
-      - name: Clean temp files
-        run: Remove-Item packages.config -Force -ErrorAction SilentlyContinue
-
-      - name: Package
-        run: |
-          Compress-Archive -Path bin\QFrame.exe,bin\QFrame.exe.config,bin\*.dll,bin\zh-Hans,README.md,LICENSE -DestinationPath QFrame.zip -Force
-
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: QFrame-${{ github.sha }}
-          path: QFrame.zip
+          path: |
+            bin/QFrame.exe
+            bin/QFrame.exe.config
+            bin/*.dll
+            bin/zh-Hans/
+            README.md
+            LICENSE
