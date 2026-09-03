@@ -9,23 +9,22 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
     steps:
       - uses: actions/checkout@v4
 
       - name: Build
-        shell: pwsh
         run: .\build.ps1
 
       - name: Test
-        shell: pwsh
         run: .\build.ps1 -Tests
 
       - name: Clean temp files
-        shell: pwsh
         run: Remove-Item packages.config -Force -ErrorAction SilentlyContinue
 
       - name: Package
-        shell: pwsh
         run: |
           Compress-Archive -Path bin\QFrame.exe,bin\QFrame.exe.config,bin\*.dll,bin\zh-Hans,README.md,LICENSE -DestinationPath QFrame.zip -Force
 
