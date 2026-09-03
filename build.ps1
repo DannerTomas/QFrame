@@ -67,6 +67,48 @@ $pkgList = @(
     "Microsoft.Bcl.AsyncInterfaces.7.0.0"
 )
 
+$pkgMap = @{}
+foreach ($entry in $pkgList) {
+    if ($entry -match '^(.+?)(\d+\..*)$') {
+        $pkgMap[$entry] = @{ Id = $Matches[1].TrimEnd('.'); Ver = $Matches[2] }
+    } else {
+        $dot = $entry.IndexOf('.')
+        $pkgMap[$entry] = @{ Id = $entry.Substring(0, $dot); Ver = $entry.Substring($dot + 1) }
+    }
+}
+
+$needRestore = @()
+foreach ($entry in $pkgList) {
+    $dir = Get-ChildItem -LiteralPath $pkgDir -Directory -ErrorAction SilentlyContinue |
+           Where-Object { $_.Name -ieq $entry } | Select-Object -First 1
+    if ($null -eq $dir) { $needRestore += $entry }
+}
+if ($needRestore.Count -gt 0) {
+    Write-Host "Restoring $($needRestore.Count) missing NuGet package(s)..."
+    $nuget = Join-Path $root "tools\nuget.exe"
+    if (-not (Test-Path $nuget)) { throw "nuget.exe not found at $nuget" }
+    $savedEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $ProgressPreference = "SilentlyContinue"
+    $cfgPath = Join-Path $root "packages.config"
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('<?xml version="1.0" encoding="utf-8"?>')
+    [void]$sb.AppendLine('<packages>')
+    foreach ($entry in $pkgList) {
+        [void]$sb.AppendLine("  <package id=`"$($pkgMap[$entry].Id)`" version=`"$($pkgMap[$entry].Ver)`" targetFramework=`"net472`" />")
+    }
+    [void]$sb.AppendLine('</packages>')
+    [System.IO.File]::WriteAllText($cfgPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
+    Write-Host "  packages.config created: $(Test-Path $cfgPath)"
+    $nugetOut = & $nuget restore $cfgPath -PackagesDirectory $pkgDir 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $ErrorActionPreference = $savedEAP
+        throw "NuGet restore failed (exit $($LASTEXITCODE))`n$($nugetOut -join "`n")"
+    }
+    Remove-Item $cfgPath -Force -ErrorAction SilentlyContinue
+    $ErrorActionPreference = $savedEAP
+    Write-Host "Packages restored."
+}
 $thirdParty = $pkgList | ForEach-Object { PkgAll $_ } | Sort-Object -Unique
 
 $frameworkRefs = @(
