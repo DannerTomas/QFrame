@@ -30,8 +30,10 @@ namespace QFrame.UI
         private readonly TextBox _runOutput;
         public Action<QueenRunMode> RunRequested;
 
+        private const int MaxAutoContinue = 3;
+
         private readonly List<QueenMessage> _history = new List<QueenMessage>();
-        private readonly QueenClient _client = new QueenClient();
+        private QueenClient _client = new QueenClient();
         private readonly StringBuilder _streamBuf = new StringBuilder();
         private readonly List<QueenFileChange> _pendingChanges = new List<QueenFileChange>();
         private readonly List<QueenSession> _sessions = new List<QueenSession>();
@@ -39,6 +41,8 @@ namespace QFrame.UI
         private bool _stickBottom = true;
         private bool _chatReady;
         private int _restoreScrollTop = -1;
+        private int _generation;
+        private int _autoContinue;
         private double _scale = 1.0;
         private string _projectPath = "";
         private QueenSession _currentSession;
@@ -48,6 +52,7 @@ namespace QFrame.UI
         public Func<string> ProjectInfoProvider;
         public Func<string> CurrentFileProvider;
         public Action<QueenFileChange> ChangeApplier;
+        public Action BeforeRequest;
         public Action OpenSettingsHandler;
 
         public QueenPanel()
@@ -408,14 +413,20 @@ namespace QFrame.UI
 
         public bool IsBusy { get { return _streaming; } }
 
+        private static bool HasApiSettings(AppSettings settings)
+        {
+            return settings != null
+                && settings.QueenApiKey != null && settings.QueenApiKey.Trim().Length > 0
+                && settings.QueenApiUrl != null && settings.QueenApiUrl.Trim().Length > 0;
+        }
+
         private void Send()
         {
             if (_streaming) return;
             string text = _input.Text;
             if (text == null || text.Trim().Length == 0) return;
             AppSettings settings = AppSettings.Load();
-            if (settings.QueenApiKey == null || settings.QueenApiKey.Trim().Length == 0 ||
-                settings.QueenApiUrl == null || settings.QueenApiUrl.Trim().Length == 0)
+            if (!HasApiSettings(settings))
             {
                 MessageBox.Show("请先在 设置 → Queen 设置 中配置 API 地址与 API Key。",
                     "Queen", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -423,19 +434,38 @@ namespace QFrame.UI
                 return;
             }
             _input.Clear();
+            _autoContinue = 0;
+            // Flush unsaved editors first: the model and the change applier
+            // must see the same on-disk content the user is looking at.
+            try { if (BeforeRequest != null) BeforeRequest(); } catch { }
             RebuildSystemPrompt(settings);
             _history.Add(new QueenMessage("user", text));
+            StartStream(settings);
+        }
+
+        // Starts one model turn from the current history. Every request gets a
+        // fresh client and generation id: an aborted/stale request can neither
+        // block the next send nor write deltas into a new conversation.
+        private void StartStream(AppSettings settings)
+        {
+            if (settings == null) return;
             _streamBuf.Length = 0;
             _streaming = true;
             _stickBottom = true;
+            _restoreScrollTop = -1;
             SetBusy(true);
+            _client.Cancel();
+            int generation = ++_generation;
+            QueenClient client = new QueenClient();
+            _client = client;
             List<QueenMessage> snapshot = new List<QueenMessage>(_history);
             Render();
-            _client.ChatAsync(settings, snapshot,
+            bool started = client.ChatAsync(settings, snapshot,
                 delegate(string delta)
                 {
                     BeginInvoke(delegate
                     {
+                        if (generation != _generation) return;
                         _streamBuf.Append(delta);
                         KickRender();
                     });
@@ -444,6 +474,7 @@ namespace QFrame.UI
                 {
                     BeginInvoke(delegate
                     {
+                        if (generation != _generation) return;
                         _streaming = false;
                         SetBusy(false);
                         FinishStream();
@@ -453,11 +484,18 @@ namespace QFrame.UI
                 {
                     BeginInvoke(delegate
                     {
+                        if (generation != _generation) return;
                         _streaming = false;
                         SetBusy(false);
                         ShowError(err);
                     });
                 });
+            if (!started && generation == _generation)
+            {
+                _streaming = false;
+                SetBusy(false);
+                ShowError("无法启动请求：上一个请求尚未结束。");
+            }
         }
 
         private void BeginInvoke(Action action)
@@ -558,6 +596,14 @@ namespace QFrame.UI
         private void FinishStream()
         {
             string raw = _streamBuf.ToString();
+            if (raw.Length == 0)
+            {
+                // Canceled before the first token (or an empty response):
+                // don't leave a blank assistant bubble in the conversation.
+                _renderTimer.Stop();
+                Render();
+                return;
+            }
             _history.Add(new QueenMessage("assistant", raw));
             SaveCurrentSession();
             _pendingChanges.Clear();
@@ -613,6 +659,10 @@ namespace QFrame.UI
                 }
                 TriggerRun(mode);
             }
+            else
+            {
+                _autoContinue = 0;
+            }
         }
 
         private void TriggerRun(QueenRunMode mode)
@@ -639,13 +689,36 @@ namespace QFrame.UI
             }
             _history.Add(new QueenMessage("user", "[系统] 编译/运行结果：\n" + text));
             SaveCurrentSession();
-            Render();
-            Send();
+            AppSettings settings = AppSettings.Load();
+            if (!HasApiSettings(settings))
+            {
+                Render();
+                return;
+            }
+            // Feed the result back to the model so @@BUILD/@@RUN/@@DEBUG form a
+            // real loop, but stop after a few consecutive automatic turns to
+            // avoid an unbounded run/answer cycle.
+            if (_autoContinue >= MaxAutoContinue)
+            {
+                try
+                {
+                    _runOutput.AppendText("\r\n[Queen] 已连续自动运行 " + MaxAutoContinue
+                        + " 次，已暂停自动反馈。请检查结果后手动继续。");
+                }
+                catch { }
+                Render();
+                return;
+            }
+            _autoContinue++;
+            StartStream(settings);
         }
 
         private void ShowError(string err)
         {
-            string msg = "抱歉，请求出错：\n" + err;
+            _renderTimer.Stop();
+            string partial = _streamBuf.Length > 0 ? _streamBuf.ToString() : "";
+            string msg = (partial.Length > 0 ? partial + "\n\n" : "")
+                + "抱歉，请求出错：\n" + err;
             _history.Add(new QueenMessage("assistant", msg));
             SaveCurrentSession();
             Render();
@@ -654,14 +727,15 @@ namespace QFrame.UI
         public void LoadForProject(string projectPath)
         {
             _projectPath = projectPath ?? "";
-            if (_history.Count > 0 && _history[0].Role == "system")
-                _history.RemoveAt(0);
-            _history.RemoveAll(m => m.Role == "assistant" || m.Role == "user");
-            _streamBuf.Length = 0;
+            _client.Cancel();
+            _generation++;
             _streaming = false;
+            _autoContinue = 0;
             _chatReady = false;
             _stickBottom = true;
-            _client.Cancel();
+            _restoreScrollTop = -1;
+            _history.RemoveAll(m => m.Role == "system" || m.Role == "assistant" || m.Role == "user");
+            _streamBuf.Length = 0;
             _pendingChanges.Clear();
             _applyBar.Controls.Clear();
             _applyBar.Height = 0;
@@ -687,6 +761,12 @@ namespace QFrame.UI
 
         private void NewConversation()
         {
+            _client.Cancel();
+            _generation++;
+            _streaming = false;
+            _autoContinue = 0;
+            _stickBottom = true;
+            _restoreScrollTop = -1;
             _currentSession = null;
             _history.Clear();
             _streamBuf.Length = 0;
@@ -724,13 +804,18 @@ namespace QFrame.UI
                 item.SubItems.Add(s.Updated == DateTime.MinValue ? "-" : s.Updated.ToLocalTime().ToString("MM-dd HH:mm"));
                 item.SubItems.Add((s.Messages == null ? 0 : s.Messages.Count).ToString());
                 item.Tag = s;
-                if (s.Id == selectId) item.Selected = true;
                 _sessionGrid.Items.Add(item);
+                if (s.Id == selectId)
+                {
+                    item.Selected = true;
+                    try { _sessionGrid.EnsureVisible(item.Index); } catch { }
+                }
             }
         }
 
         private void OpenSelectedSession()
         {
+            if (_streaming) return;
             if (_sessionGrid.SelectedItems.Count == 0)
             {
                 MessageBox.Show("请先选择要打开的会话。", "Queen",
@@ -749,6 +834,9 @@ namespace QFrame.UI
             _pendingChanges.Clear();
             _applyBar.Controls.Clear();
             _applyBar.Height = 0;
+            _autoContinue = 0;
+            _stickBottom = true;
+            _restoreScrollTop = -1;
             SetBusy(false);
             _tabs.SelectedTab = _pgChat;
             Render();
@@ -757,6 +845,7 @@ namespace QFrame.UI
 
         private void DeleteCurrentSession()
         {
+            if (_streaming) return;
             if (_sessionGrid.SelectedItems.Count == 0)
             {
                 MessageBox.Show("请先选择要删除的会话。", "Queen",
@@ -794,7 +883,7 @@ namespace QFrame.UI
                 _currentSession.Messages = new List<QueenMessage>(conv);
                 QueenSessionStore.Save(_projectPath, _currentSession);
                 int idx = _sessions.FindIndex(s => s.Id == _currentSession.Id);
-                if (idx < 0) _sessions.Add(_currentSession);
+                if (idx < 0) _sessions.Insert(0, _currentSession);
                 RefreshSessionList(_currentSession.Id);
             }
             catch { }
@@ -892,7 +981,7 @@ namespace QFrame.UI
             try
             {
                 if (_chat.Document == null) return false;
-                string html = EscapeHtml(_streamBuf.ToString()).Replace("\n", "<br/>");
+                string html = MarkdownLite.ToHtml(_streamBuf.ToString());
                 object r = _chat.Document.InvokeScript("__qfUpdate",
                     new object[] { html, finished ? "1" : "0" });
                 return r as string == "1";
@@ -929,14 +1018,20 @@ namespace QFrame.UI
             sb.Append(".ai{background:" + aiBg + ";}");
             sb.Append("pre{background:rgba(127,127,127,0.18);border-radius:6px;padding:8px;overflow:auto;white-space:pre;}");
             sb.Append("code{font-family:Consolas,'Courier New',monospace;}");
+            sb.Append("p{margin:0 0 8px;}p:last-child{margin-bottom:0;}");
+            sb.Append("ul,ol{margin:4px 0 8px 18px;padding:0;}li{margin:0 0 2px;}");
+            sb.Append("h1,h2,h3,h4,h5,h6{font-size:1.05em;margin:8px 0 4px;}");
+            sb.Append("blockquote{margin:4px 0;padding-left:8px;border-left:3px solid rgba(127,127,127,0.45);}");
+            sb.Append("a{color:#2a62a8;}");
             sb.Append("</style></head><body><div id=\"wrap\">");
             foreach (QueenMessage m in _history)
             {
                 if (m.Role == "system") continue;
                 string cls = m.Role == "user" ? "user" : "ai";
                 string label = m.Role == "user" ? "你" : "Queen";
-                string body = EscapeHtml(m.Content);
-                body = body.Replace("\n", "<br/>");
+                string body = m.Role == "assistant"
+                    ? MarkdownLite.ToHtml(m.Content)
+                    : EscapeHtml(m.Content).Replace("\n", "<br/>");
                 sb.Append("<div class=\"msg " + cls + "\"><b>" + label + "</b><br/>" + body + "</div>");
             }
             if (_history.Count == 0 || (_history.Count == 1 && _history[0].Role == "system"))
@@ -946,9 +1041,9 @@ namespace QFrame.UI
             }
             if (_streaming)
             {
-                string live = EscapeHtml(_streamBuf.ToString()).Replace("\n", "<br/>");
+                string live = MarkdownLite.ToHtml(_streamBuf.ToString());
                 sb.Append("<div class=\"msg ai\"><b>Queen</b><br/>");
-                sb.Append("<span id=\"livebody\">" + live + "</span>");
+                sb.Append("<div id=\"livebody\">" + live + "</div>");
                 sb.Append("<span id=\"caret\">▍</span></div>");
             }
             sb.Append("</div>");

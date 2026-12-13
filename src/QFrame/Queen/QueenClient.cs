@@ -50,50 +50,57 @@ namespace QFrame.Queen
             }
         }
 
-        public void ChatAsync(AppSettings settings, List<QueenMessage> history,
+        public bool ChatAsync(AppSettings settings, List<QueenMessage> history,
             Action<string> onDelta, Action onDone, Action<string> onError)
         {
-            if (IsBusy) return;
+            if (IsBusy) return false;
             IsBusy = true;
             _cancelRequested = false;
             string body = BuildBody(settings, history);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string error = null;
+                HttpWebRequest req = null;
                 try
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ChatUrl(settings.QueenApiUrl));
-                    req.Method = "POST";
-                    req.ContentType = "application/json";
-                    req.Timeout = 180000;
-                    req.ReadWriteTimeout = 180000;
-                    req.Headers.Add(HttpRequestHeader.Authorization, "Bearer " + settings.QueenApiKey);
-                    byte[] payload = new UTF8Encoding(false).GetBytes(body);
-                    req.ContentLength = payload.Length;
-                    using (Stream rs = req.GetRequestStream())
-                        rs.Write(payload, 0, payload.Length);
-                    _request = req;
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                    using (Stream stream = resp.GetResponseStream())
-                    using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
+                    // A cancel that lands before this worker starts must not
+                    // fire a request at all.
+                    if (!_cancelRequested)
                     {
-                        bool sse = (resp.ContentType != null &&
-                            resp.ContentType.IndexOf("event-stream", StringComparison.OrdinalIgnoreCase) >= 0);
-                        if (sse)
-                            ReadSse(reader, onDelta);
-                        else
-                            ReadWhole(reader, onDelta);
+                        req = (HttpWebRequest)WebRequest.Create(ChatUrl(settings.QueenApiUrl));
+                        // Publish the request before any blocking I/O so
+                        // Cancel() can always abort it.
+                        _request = req;
+                        req.Method = "POST";
+                        req.ContentType = "application/json";
+                        req.Timeout = 180000;
+                        req.ReadWriteTimeout = 180000;
+                        req.Headers.Add(HttpRequestHeader.Authorization, "Bearer " + settings.QueenApiKey);
+                        byte[] payload = new UTF8Encoding(false).GetBytes(body);
+                        req.ContentLength = payload.Length;
+                        using (Stream rs = req.GetRequestStream())
+                            rs.Write(payload, 0, payload.Length);
+                        AbortIfCanceled();
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (Stream stream = resp.GetResponseStream())
+                        using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
+                        {
+                            bool sse = (resp.ContentType != null &&
+                                resp.ContentType.IndexOf("event-stream", StringComparison.OrdinalIgnoreCase) >= 0);
+                            Action<string> sink = delegate(string delta)
+                            {
+                                if (!_cancelRequested && onDelta != null) onDelta(delta);
+                            };
+                            if (sse)
+                                ReadSse(reader, sink);
+                            else
+                                ReadWhole(reader, sink);
+                        }
                     }
                 }
                 catch (WebException ex)
                 {
-                    if (_cancelRequested)
-                    {
-                    }
-                    else
-                    {
-                        error = DescribeWebException(ex);
-                    }
+                    if (!_cancelRequested) error = DescribeWebException(ex);
                 }
                 catch (Exception ex)
                 {
@@ -101,7 +108,7 @@ namespace QFrame.Queen
                 }
                 finally
                 {
-                    _request = null;
+                    if (object.ReferenceEquals(_request, req)) _request = null;
                 }
                 IsBusy = false;
                 if (error != null)
@@ -113,13 +120,23 @@ namespace QFrame.Queen
                     if (onDone != null) onDone();
                 }
             });
+            return true;
         }
 
-        private static void ReadSse(StreamReader reader, Action<string> onDelta)
+        private void AbortIfCanceled()
+        {
+            if (!_cancelRequested) return;
+            HttpWebRequest r = _request;
+            if (r == null) return;
+            try { r.Abort(); } catch { }
+        }
+
+        private void ReadSse(StreamReader reader, Action<string> onDelta)
         {
             string line;
             while ((line = reader.ReadLine()) != null)
             {
+                if (_cancelRequested) return;
                 if (line.Length == 0 || line.StartsWith(":")) continue;
                 if (!line.StartsWith("data:")) continue;
                 string data = line.Substring(5).Trim();
@@ -133,9 +150,10 @@ namespace QFrame.Queen
             }
         }
 
-        private static void ReadWhole(StreamReader reader, Action<string> onDelta)
+        private void ReadWhole(StreamReader reader, Action<string> onDelta)
         {
             string json = reader.ReadToEnd();
+            if (_cancelRequested) return;
             if (json == null || json.Length == 0) return;
             string err = MiniJson.GetString(json, "message");
             if (err != null && json.Contains("\"error\""))

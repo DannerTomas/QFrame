@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using QFrame.Queen;
 
 namespace QFrame.Tests
@@ -13,6 +14,8 @@ namespace QFrame.Tests
             TestChanges();
             TestSessions();
             TestModelIds();
+            TestPathSafety();
+            TestEditRules();
         }
 
         private static void TestMarkdown()
@@ -47,6 +50,20 @@ namespace QFrame.Tests
 
             h = MarkdownLite.ToHtml("---");
             Program.Check(h.Contains("<hr/>"), "queen md: 分隔线");
+
+            h = MarkdownLite.ToHtml("[x](javascript:alert(1))");
+            Program.Check(!h.Contains("<a ") && !h.Contains("href="), "queen md: 拒绝 javascript 链接");
+
+            h = MarkdownLite.ToHtml("[x](https://a.com/\" onclick=\"alert(1))");
+            Program.Check(h.Contains("&quot;") && !h.Contains("onclick=\"") && !h.Contains("href=\"https://a.com/\" onclick"),
+                "queen md: 链接属性转义");
+
+            h = MarkdownLite.ToHtml("`**x**` 之后 **粗**");
+            Program.Check(h.Contains("<code>**x**</code>") && h.Contains("<b>粗</b>"),
+                "queen md: 行内代码不参与强调");
+
+            h = MarkdownLite.ToHtml("- 第一行\n  续行");
+            Program.Check(h.Contains("<li>第一行 续行</li>"), "queen md: 列表续行 HTML 合法");
         }
 
         private static void TestJson()
@@ -83,6 +100,10 @@ namespace QFrame.Tests
             changes = QueenChanges.Parse("@@FILE C:\\abs\\x.cs\n```\nx\n```");
             Program.Check(changes.Count == 0, "queen changes: 拒绝绝对路径");
 
+            changes = QueenChanges.Parse("@@FILE \"src/Quoted.cs\"\n```\nx\n```");
+            Program.Check(changes.Count == 1 && changes[0].Path == "src/Quoted.cs",
+                "queen changes: 去除路径引号");
+
             changes = QueenChanges.Parse("没有标记的普通回复");
             Program.Check(changes.Count == 0, "queen changes: 普通文本无变更");
 
@@ -107,6 +128,21 @@ namespace QFrame.Tests
             string key = QueenSessionStore.ProjectKey(@"C:\Temp\_qtest_");
             Program.Check(key.Length > 0 && key.IndexOf('\\') < 0, "queen session: 项目键无非法字符");
             Program.Check(QueenSessionStore.ProjectKey(null) == "_global", "queen session: 无项目用 _global");
+            string longPath = @"C:\Temp\" + new string('长', 80) + @"\proj.qsln";
+            string key1 = QueenSessionStore.ProjectKey(longPath);
+            string key2 = QueenSessionStore.ProjectKey(longPath);
+            Program.Check(key1 == key2 && key1.Length <= 60,
+                "queen session: 长路径键稳定且有界");
+            Program.Check(key1.EndsWith("_af47948ac176"),
+                "queen session: 长路径哈希跨进程稳定");
+            QueenSession bad = new QueenSession();
+            bad.Id = "..\\evil";
+            bad.Title = "bad";
+            bad.Messages.Add(new QueenMessage("user", "x"));
+            QueenSessionStore.Save(@"C:\Temp\_qtest_bad_", bad);
+            Program.Check(bad.Id.IndexOf('\\') < 0 && bad.Id.IndexOf('/') < 0 && bad.Id != "..\\evil",
+                "queen session: 不安全 Id 被替换");
+            QueenSessionStore.Delete(@"C:\Temp\_qtest_bad_", bad);
 
             Program.Check(QueenSessionStore.GenerateTitle("帮我写一个登录页面\n第二行") == "帮我写一个登录页面 第二行",
                 "queen session: 标题取首行前缀");
@@ -145,6 +181,48 @@ namespace QFrame.Tests
             QueenSessionStore.Delete(@"C:\Temp\_qtest_", s2);
             QueenSessionStore.Delete(@"C:\Temp\_qtest_", s);
             Program.Check(QueenSessionStore.LoadAll(@"C:\Temp\_qtest_").Count == 0, "queen session: 删除后为空");
+        }
+
+        private static void TestPathSafety()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "_qframe_path_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                string inside = QueenPath.ResolveInProject(root, "src/Hero.cs");
+                Program.Check(inside == Path.GetFullPath(Path.Combine(root, "src", "Hero.cs")),
+                    "queen path: 项目内路径可解析");
+                Program.Check(QueenPath.ResolveInProject(root, "..\\evil.cs") == null,
+                    "queen path: 拒绝 .. 逃逸");
+                string sibling = root + "_evil";
+                Program.Check(QueenPath.ResolveInProject(root,
+                    "..\\" + Path.GetFileName(sibling) + "\\x.cs") == null,
+                    "queen path: 拒绝同前缀兄弟目录");
+                Program.Check(QueenPath.ResolveInProject(root, "") == null,
+                    "queen path: 拒绝空路径");
+                Program.Check(QueenPath.IsProjectFile(Path.Combine(root, "p.qsln"), Path.Combine(root, "p.qsln")),
+                    "queen path: 识别项目文件");
+                Program.Check(!QueenPath.IsProjectFile(Path.Combine(root, "p.qsln"), inside),
+                    "queen path: 普通文件不是项目文件");
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch { }
+            }
+        }
+
+        private static void TestEditRules()
+        {
+            string updated;
+            string error;
+            Program.Check(QueenEdit.Apply("a\nb\nc", "b", "X", out updated, out error)
+                && updated == "a\nX\nc", "queen edit: 唯一片段替换");
+            Program.Check(!QueenEdit.Apply("a\na", "a", "x", out updated, out error)
+                && updated == "a\na", "queen edit: 重复片段拒绝");
+            Program.Check(!QueenEdit.Apply("abc", "z", "x", out updated, out error),
+                "queen edit: 未找到片段拒绝");
+            Program.Check(QueenEdit.Apply("abc", "", "new", out updated, out error)
+                && updated == "new", "queen edit: 空搜索为整体替换");
         }
 
         private static void TestModelIds()

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace QFrame.Queen
@@ -39,15 +40,47 @@ namespace QFrame.Queen
         public static string ProjectKey(string projectPath)
         {
             if (projectPath == null || projectPath.Trim().Length == 0) return "_global";
+            string lower = projectPath.ToLowerInvariant();
             StringBuilder sb = new StringBuilder();
-            foreach (char c in projectPath.ToLowerInvariant())
+            foreach (char c in lower)
             {
                 if (char.IsLetterOrDigit(c)) sb.Append(c);
                 else sb.Append('_');
             }
             string s = sb.ToString();
-            if (s.Length > 60) s = s.Substring(0, 60) + "_" + projectPath.GetHashCode().ToString("X8");
+            // Long paths used to append string.GetHashCode(), which is not a
+            // stable persistent identifier. Keep the readable prefix but use a
+            // deterministic hash so sessions survive restarts and CLR updates.
+            if (s.Length > 60) s = s.Substring(0, 40) + "_" + StableHash(lower);
             return s;
+        }
+
+        private static string StableHash(string s)
+        {
+            try
+            {
+                using (SHA1 sha = SHA1.Create())
+                {
+                    byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(s));
+                    StringBuilder sb = new StringBuilder(12);
+                    for (int i = 0; i < 6; i++) sb.Append(hash[i].ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch
+            {
+                // Hashing unavailable: fall back to a length-based suffix so the
+                // key is at least stable and still bounded.
+                return s.Length.ToString("x8");
+            }
+        }
+
+        private static bool IsSafeId(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id == "." || id == "..") return false;
+            if (id.IndexOf('\\') >= 0 || id.IndexOf('/') >= 0 || id.IndexOf(':') >= 0) return false;
+            if (id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+            return true;
         }
 
         public static string GenerateTitle(string firstUserMessage)
@@ -65,8 +98,11 @@ namespace QFrame.Queen
             {
                 string dir = Path.Combine(SessionsRoot, ProjectKey(projectPath));
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                if (session.Id == null || session.Id.Length == 0)
-                    session.Id = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+                if (!IsSafeId(session.Id))
+                    session.Id = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-"
+                        + Guid.NewGuid().ToString("N").Substring(0, 6);
+                if (session.Messages == null)
+                    session.Messages = new List<QueenMessage>();
                 session.Updated = DateTime.Now;
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine(Magic);
@@ -119,7 +155,7 @@ namespace QFrame.Queen
         {
             try
             {
-                if (session == null || session.Id == null || session.Id.Length == 0) return;
+                if (session == null || !IsSafeId(session.Id)) return;
                 string f = Path.Combine(SessionsRoot, ProjectKey(projectPath), session.Id + ".session");
                 if (File.Exists(f)) File.Delete(f);
             }

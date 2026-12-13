@@ -55,6 +55,10 @@ namespace QFrame
             try
             {
                 doc.Editor.Text = File.ReadAllText(doc.FileName, Encoding.UTF8);
+                // Setting Text raises TextChanged and marks the buffer dirty;
+                // the reloaded content matches disk, so clear that flag.
+                doc.Editor.MarkSaved();
+                UpdateTabTitle(doc.Editor);
             }
             catch
             {
@@ -65,12 +69,24 @@ namespace QFrame
         private void ApplyQueenChange(QueenFileChange fc)
         {
             if (fc == null || fc.Path == null || fc.Path.Length == 0) return;
+            if (_project == null)
+            {
+                MessageBox.Show("当前未打开项目，无法应用 Queen 的修改。", "Queen",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             try
             {
-                string full = Path.GetFullPath(Path.Combine(_project.ProjectDirectory, fc.Path.Replace('/', '\\')));
-                if (!full.StartsWith(Path.GetFullPath(_project.ProjectDirectory), StringComparison.OrdinalIgnoreCase))
+                string full = QueenPath.ResolveInProject(_project.ProjectDirectory, fc.Path);
+                if (full == null)
                 {
                     MessageBox.Show("路径越出项目目录，已拒绝：" + fc.Path, "Queen",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (QueenPath.IsProjectFile(_project.Path, full))
+                {
+                    MessageBox.Show("不允许 Queen 修改项目文件本身：" + fc.Path, "Queen",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -78,9 +94,10 @@ namespace QFrame
                 {
                     CloseDocFile(full);
                     if (File.Exists(full)) File.Delete(full);
-                    _project.Files.Remove(_project.ToRelative(full));
+                    _project.RemoveFile(_project.ToRelative(full));
                     RefreshExplorer();
                     AppendOutput("[Queen] 已删除文件: " + fc.Path);
+                    AfterQueenFilesChanged();
                     return;
                 }
                 if (fc.Edit)
@@ -92,22 +109,49 @@ namespace QFrame
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(full, fc.Content, new UTF8Encoding(false));
                 string rel = _project.ToRelative(full);
-                if (!_project.Files.Contains(rel))
-                {
-                    _project.Files.Add(rel);
-                    _projectIndexDirty = true;
-                }
+                _project.AddFile(rel);
                 if (FindDoc(full) != null)
                     ReloadOpenedDocument(full);
                 else
                     OpenDocument(full);
                 RefreshExplorer();
                 AppendOutput("[Queen] 已写入文件: " + rel + " (" + fc.Content.Length + " 字符)");
+                AfterQueenFilesChanged();
             }
             catch (Exception ex)
             {
                 MessageBox.Show("应用 Queen 的修改失败:\n" + ex.Message, "Queen",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private bool _queenAnalyzerRefreshPending;
+
+        // Persist agent file changes and refresh both the fast project index
+        // and the Roslyn workspace, so new/removed files are visible to
+        // completion/diagnostics immediately and survive a project reload.
+        // Refreshes are coalesced: a turn may apply many files in one loop,
+        // and starting a Roslyn workspace rebuild per file would run several
+        // SetProject calls concurrently on the same analyzer.
+        private void AfterQueenFilesChanged()
+        {
+            if (_project == null) return;
+            _projectIndexDirty = true;
+            try { _project.Save(); } catch { }
+            if (_queenAnalyzerRefreshPending) return;
+            _queenAnalyzerRefreshPending = true;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    _queenAnalyzerRefreshPending = false;
+                    if (IsDisposed) return;
+                    RefreshAnalyzerProject();
+                }));
+            }
+            catch
+            {
+                _queenAnalyzerRefreshPending = false;
             }
         }
 
@@ -121,30 +165,38 @@ namespace QFrame
             }
             string content = File.ReadAllText(full, Encoding.UTF8);
             string search = fc.Search ?? "";
-            if (search.Length == 0)
+            string updated;
+            string error;
+            if (!QueenEdit.Apply(content, search, fc.Replace ?? "", out updated, out error))
             {
-                File.WriteAllText(full, fc.Replace ?? "", new UTF8Encoding(false));
-                AppendOutput("[Queen] 已整体替换文件: " + fc.Path);
+                MessageBox.Show(error + "，已跳过编辑：" + fc.Path, "Queen",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
-            else
-            {
-                int idx = content.IndexOf(search, StringComparison.Ordinal);
-                if (idx < 0)
-                {
-                    MessageBox.Show("未在当前文件中找到要替换的内容，已跳过编辑：" + fc.Path, "Queen",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                string updated = content.Substring(0, idx) + (fc.Replace ?? "")
-                    + content.Substring(idx + search.Length);
-                File.WriteAllText(full, updated, new UTF8Encoding(false));
-                AppendOutput("[Queen] 已应用增量编辑: " + fc.Path);
-            }
+            File.WriteAllText(full, updated, new UTF8Encoding(false));
+            AppendOutput(search.Length == 0
+                ? "[Queen] 已整体替换文件: " + fc.Path
+                : "[Queen] 已应用增量编辑: " + fc.Path);
             if (FindDoc(full) != null)
                 ReloadOpenedDocument(full);
             else
                 OpenDocument(full);
+            _project.AddFile(_project.ToRelative(full));
             RefreshExplorer();
+            AfterQueenFilesChanged();
+        }
+
+        private const int MaxRunCaptureChars = 512 * 1024;
+
+        private static void AppendCapped(StringBuilder sb, string line)
+        {
+            if (sb.Length >= MaxRunCaptureChars) return;
+            if (line.Length + 2 > MaxRunCaptureChars - sb.Length)
+            {
+                sb.AppendLine("[输出过长，已截断]");
+                return;
+            }
+            sb.AppendLine(line);
         }
 
         private void QueenRunAndReport(QueenRunMode mode)
@@ -244,18 +296,22 @@ namespace QFrame
                 StringBuilder errB = new StringBuilder();
                 p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
-                    if (e.Data != null) outB.AppendLine(e.Data);
+                    if (e.Data != null) AppendCapped(outB, e.Data);
                 };
                 p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
-                    if (e.Data != null) errB.AppendLine(e.Data);
+                    if (e.Data != null) AppendCapped(errB, e.Data);
                 };
                 p.Start();
+                // Non-interactive agent run: close stdin so Console.ReadLine()
+                // and friends see EOF instead of blocking until the timeout.
+                try { p.StandardInput.Close(); } catch { }
                 p.BeginOutputReadLine();
                 p.BeginErrorReadLine();
                 if (!p.WaitForExit(timeoutMs))
                 {
                     try { p.Kill(); } catch { }
+                    try { p.WaitForExit(2000); } catch { }
                     stdout = outB.ToString();
                     stderr = errB.ToString() + "\n[运行超时，已强制结束]";
                     return -1;

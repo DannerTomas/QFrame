@@ -91,7 +91,10 @@ namespace QFrame.Queen
                 }
                 if (inUl || inOl)
                 {
-                    sb.Insert(sb.Length - 4, " " + Inline(line.Trim()));
+                    // Merge a lazy continuation line into the last list item.
+                    // </li> is 5 chars; inserting before it keeps the markup valid.
+                    int at = sb.Length - "</li>".Length;
+                    if (at >= 0) sb.Insert(at, " " + Inline(line.Trim()));
                     continue;
                 }
                 para.Add(line);
@@ -165,33 +168,37 @@ namespace QFrame.Queen
         public static string Inline(string text)
         {
             string s = Escape(text);
-            s = ReplaceCode(s);
-            s = ReplaceBold(s);
-            s = ReplaceItalic(s);
-            s = ReplaceLinks(s);
-            return s;
-        }
-
-        private static string ReplaceCode(string s)
-        {
-            StringBuilder sb = new StringBuilder();
-            int i = 0;
-            while (i < s.Length)
+            StringBuilder sb = new StringBuilder(s.Length + 16);
+            int pos = 0;
+            while (pos < s.Length)
             {
-                if (s[i] == '`')
+                int open = s.IndexOf('`', pos);
+                if (open < 0)
                 {
-                    int end = s.IndexOf('`', i + 1);
-                    if (end > i + 1)
-                    {
-                        sb.Append("<code>").Append(s.Substring(i + 1, end - i - 1)).Append("</code>");
-                        i = end + 1;
-                        continue;
-                    }
+                    AppendInline(sb, s.Substring(pos));
+                    break;
                 }
-                sb.Append(s[i]);
-                i++;
+                int end = s.IndexOf('`', open + 1);
+                if (end < 0)
+                {
+                    AppendInline(sb, s.Substring(pos));
+                    break;
+                }
+                AppendInline(sb, s.Substring(pos, open - pos));
+                sb.Append("<code>").Append(s.Substring(open + 1, end - open - 1)).Append("</code>");
+                pos = end + 1;
             }
             return sb.ToString();
+        }
+
+        // Emphasis/link processing only sees text outside inline code spans.
+        private static void AppendInline(StringBuilder sb, string text)
+        {
+            if (text == null || text.Length == 0) return;
+            string s = ReplaceBold(text);
+            s = ReplaceItalic(s);
+            s = ReplaceLinks(s);
+            sb.Append(s);
         }
 
         private static string ReplaceBold(string s)
@@ -234,13 +241,49 @@ namespace QFrame.Queen
                 int mid = s.IndexOf("](", open + 1, StringComparison.Ordinal);
                 int close = mid < 0 ? -1 : s.IndexOf(')', mid + 2);
                 if (mid < 0 || close < 0) break;
+                string url = s.Substring(mid + 2, close - mid - 2).Trim();
+                if (!IsSafeUrl(url))
+                {
+                    // Keep the original (escaped) text; never emit a
+                    // javascript:/data:/file: href into the WebBrowser.
+                    sb.Append(s, pos, close + 1 - pos);
+                    pos = close + 1;
+                    continue;
+                }
                 sb.Append(s, pos, open - pos);
-                sb.Append("<a href=\"").Append(s, mid + 2, close - mid - 2).Append("\">")
+                sb.Append("<a href=\"").Append(EscapeAttribute(url)).Append("\">")
                   .Append(s, open + 1, mid - open - 1).Append("</a>");
                 pos = close + 1;
             }
             sb.Append(s, pos, s.Length - pos);
             return sb.ToString();
+        }
+
+        private static bool IsSafeUrl(string url)
+        {
+            if (url == null) return false;
+            string u = url.Trim();
+            if (u.Length == 0) return false;
+            if (u.StartsWith("//") || u.StartsWith("\\\\")) return false;
+            int colon = u.IndexOf(':');
+            if (colon < 0) return true;
+            string scheme = u.Substring(0, colon);
+            for (int i = 0; i < scheme.Length; i++)
+            {
+                char c = scheme[i];
+                if (!(char.IsLetterOrDigit(c) || c == '+' || c == '-' || c == '.'))
+                    return true;
+            }
+            return scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+                || scheme.Equals("https", StringComparison.OrdinalIgnoreCase)
+                || scheme.Equals("mailto", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Input is already HTML-escaped; only quotes can break out of an
+        // attribute value and must be encoded.
+        private static string EscapeAttribute(string s)
+        {
+            return s.Replace("\"", "&quot;").Replace("'", "&#39;");
         }
 
         public static string Escape(string s)

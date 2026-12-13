@@ -146,7 +146,11 @@ namespace QFrame.Queen
         {
             string t = line.TrimStart();
             if (!t.StartsWith(marker)) return null;
-            string path = t.Substring(marker.Length).Trim().Trim('`');
+            string path = t.Substring(marker.Length).Trim().Trim('`').Trim();
+            if (path.Length >= 2 &&
+                ((path[0] == '"' && path[path.Length - 1] == '"') ||
+                 (path[0] == '\'' && path[path.Length - 1] == '\'')))
+                path = path.Substring(1, path.Length - 2).Trim();
             if (path.Length == 0) return null;
             if (path.IndexOf("..") >= 0 || path.StartsWith("/") || path.IndexOf(':') >= 0) return null;
             return path.Replace('\\', '/');

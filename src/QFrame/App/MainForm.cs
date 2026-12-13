@@ -652,6 +652,7 @@ namespace QFrame
             _queen.ProjectInfoProvider = BuildQueenProjectInfo;
             _queen.CurrentFileProvider = BuildQueenCurrentFile;
             _queen.ChangeApplier = ApplyQueenChange;
+            _queen.BeforeRequest = delegate { SaveAllDocuments(); };
             _queen.OpenSettingsHandler = delegate { ShowSettings(); };
             _queen.RunRequested = delegate(QueenRunMode mode) { QueenRunAndReport(mode); };
             _rootSplit.Panel2.Controls.Add(_queen);
