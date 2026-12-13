@@ -37,6 +37,8 @@ namespace QFrame.UI
         private readonly List<QueenSession> _sessions = new List<QueenSession>();
         private bool _streaming;
         private bool _stickBottom = true;
+        private bool _chatReady;
+        private int _restoreScrollTop = -1;
         private double _scale = 1.0;
         private string _projectPath = "";
         private QueenSession _currentSession;
@@ -89,10 +91,24 @@ namespace QFrame.UI
             _chat.Navigating += OnChatNavigating;
             _chat.DocumentCompleted += delegate
             {
+                _chatReady = true;
                 try
                 {
-                    if (_stickBottom && _chat.Document != null && _chat.Document.Window != null)
-                        _chat.Document.Window.ScrollTo(0, int.MaxValue);
+                    // A full document reload starts at the top. Follow the
+                    // newest content when the user was already at the bottom;
+                    // otherwise put them back where they were.
+                    if (_streaming) UpdateLiveDom(false);
+                    if (_stickBottom)
+                    {
+                        ScrollChatToBottom();
+                        _restoreScrollTop = -1;
+                    }
+                    else if (_restoreScrollTop >= 0)
+                    {
+                        int y = _restoreScrollTop;
+                        _restoreScrollTop = -1;
+                        _chat.Document.InvokeScript("__qfScrollTo", new object[] { y });
+                    }
                 }
                 catch { }
             };
@@ -223,7 +239,8 @@ namespace QFrame.UI
             _renderTimer.Tick += delegate
             {
                 _renderTimer.Stop();
-                Render();
+                if (_streaming) UpdateLiveChat(false);
+                else Render();
             };
 
             Controls.Add(_tabs);
@@ -410,6 +427,7 @@ namespace QFrame.UI
             _history.Add(new QueenMessage("user", text));
             _streamBuf.Length = 0;
             _streaming = true;
+            _stickBottom = true;
             SetBusy(true);
             List<QueenMessage> snapshot = new List<QueenMessage>(_history);
             Render();
@@ -570,7 +588,11 @@ namespace QFrame.UI
                 }
                 _applyBar.Height = I(40);
             }
-            Render();
+            _renderTimer.Stop();
+            UpdateLiveChat(true);
+            // The apply bar may appear after the stream, shrinking the viewport.
+            // Re-pin to the bottom once layout has settled if the user is there.
+            if (_stickBottom) BeginInvoke(new Action(ScrollChatToBottom));
 
             QueenRunMode mode = QueenRunMode.Build;
             bool hasRun = false;
@@ -637,6 +659,8 @@ namespace QFrame.UI
             _history.RemoveAll(m => m.Role == "assistant" || m.Role == "user");
             _streamBuf.Length = 0;
             _streaming = false;
+            _chatReady = false;
+            _stickBottom = true;
             _client.Cancel();
             _pendingChanges.Clear();
             _applyBar.Controls.Clear();
@@ -807,11 +831,85 @@ namespace QFrame.UI
                 // handle inside the shown form — setting it forces the ActiveX
                 // to create its windows too early (see GetScale comment).
                 if (!IsDisposed && IsHandleCreated && _chat != null && _chat.IsHandleCreated)
+                {
+                    // Remember whether the user was following the bottom, and
+                    // where they were when not, so the reload can restore it.
+                    _stickBottom = ReadPageStick();
+                    if (_stickBottom) _restoreScrollTop = -1;
+                    else if (_restoreScrollTop < 0) _restoreScrollTop = ReadPageScrollTop();
+                    _chatReady = false;
                     _chat.DocumentText = BuildHtml();
+                }
             }
             catch
             {
             }
+        }
+
+        private bool ReadPageStick()
+        {
+            try
+            {
+                if (_chat.Document != null)
+                {
+                    object o = _chat.Document.InvokeScript("__qfStickValue");
+                    if (o is bool) return (bool)o;
+                }
+            }
+            catch { }
+            return _stickBottom;
+        }
+
+        private int ReadPageScrollTop()
+        {
+            try
+            {
+                if (_chat.Document != null)
+                {
+                    object o = _chat.Document.InvokeScript("__qfTopValue");
+                    if (o != null) return Convert.ToInt32(o);
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        private void ScrollChatToBottom()
+        {
+            try
+            {
+                if (_chat.Document != null)
+                    _chat.Document.InvokeScript("__qfScroll", new object[] { "1" });
+            }
+            catch { }
+        }
+
+        // Advances the streaming block in place. Reloading the whole document
+        // on every delta resets the scrollbar to the top, so during a stream
+        // only the live message body is rewritten.
+        private bool UpdateLiveDom(bool finished)
+        {
+            try
+            {
+                if (_chat.Document == null) return false;
+                string html = EscapeHtml(_streamBuf.ToString()).Replace("\n", "<br/>");
+                object r = _chat.Document.InvokeScript("__qfUpdate",
+                    new object[] { html, finished ? "1" : "0" });
+                return r as string == "1";
+            }
+            catch { return false; }
+        }
+
+        private void UpdateLiveChat(bool finished)
+        {
+            if (_chatReady && UpdateLiveDom(finished))
+            {
+                _stickBottom = ReadPageStick();
+                return;
+            }
+            // The live block is not available (document still loading or
+            // rebuilt from history): fall back to a full render.
+            Render();
         }
 
         private string BuildHtml()
@@ -849,10 +947,41 @@ namespace QFrame.UI
             if (_streaming)
             {
                 string live = EscapeHtml(_streamBuf.ToString()).Replace("\n", "<br/>");
-                sb.Append("<div class=\"msg ai\"><b>Queen</b><br/>" + live + "<span id=\"caret\">▍</span></div>");
+                sb.Append("<div class=\"msg ai\"><b>Queen</b><br/>");
+                sb.Append("<span id=\"livebody\">" + live + "</span>");
+                sb.Append("<span id=\"caret\">▍</span></div>");
             }
             sb.Append("</div>");
-            sb.Append("<script>function s(){var w=document.body;if(w){w.scrollTop=w.scrollHeight;}}window.onload=s;setTimeout(s,50);</script>");
+            // Sticky-bottom bookkeeping. In IE standards mode the scrolling
+            // element is documentElement, not body; in quirks mode it is body.
+            // Track both, and only follow new content while the user is
+            // already parked at the bottom.
+            sb.Append("<script>");
+            sb.Append("var __qfStick=true;");
+            sb.Append("function __qfMax(){var b=document.body,d=document.documentElement;");
+            sb.Append("var m=(b&&b.scrollHeight)?b.scrollHeight-b.clientHeight:0;");
+            sb.Append("var n=(d&&d.scrollHeight)?d.scrollHeight-d.clientHeight:0;");
+            sb.Append("m=m>0?m:0;n=n>0?n:0;return n>m?n:m;}");
+            sb.Append("function __qfTop(){var b=document.body,d=document.documentElement;");
+            sb.Append("var y=(typeof window.pageYOffset=='number')?window.pageYOffset:0;");
+            sb.Append("if(!y&&d)y=d.scrollTop;if(!y&&b)y=b.scrollTop;return y||0;}");
+            sb.Append("function __qfOnScroll(){__qfStick=(__qfMax()-__qfTop())<=8;}");
+            sb.Append("function __qfScroll(force){if(force)__qfStick=true;if(!__qfStick)return;");
+            sb.Append("var y=__qfMax();window.scrollTo(0,y);");
+            sb.Append("if(document.documentElement)document.documentElement.scrollTop=y;");
+            sb.Append("if(document.body)document.body.scrollTop=y;}");
+            sb.Append("function __qfScrollTo(y){window.scrollTo(0,y);");
+            sb.Append("if(document.documentElement)document.documentElement.scrollTop=y;");
+            sb.Append("if(document.body)document.body.scrollTop=y;__qfOnScroll();}");
+            sb.Append("function __qfStickValue(){return __qfStick;}");
+            sb.Append("function __qfTopValue(){return __qfTop();}");
+            sb.Append("function __qfUpdate(html,finished){var el=document.getElementById('livebody');");
+            sb.Append("if(!el)return '0';el.innerHTML=html;");
+            sb.Append("var c=document.getElementById('caret');");
+            sb.Append("if(c)c.style.display=(finished=='1')?'none':'';");
+            sb.Append("__qfScroll(false);return '1';}");
+            sb.Append("window.onscroll=__qfOnScroll;");
+            sb.Append("</script>");
             sb.Append("</body></html>");
             return sb.ToString();
         }
