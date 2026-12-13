@@ -160,6 +160,18 @@ namespace QFrame.Tests
                 "https://api.x.com/v1/models", "queen models: chat地址推导models地址");
             Program.Check(QueenClient.ModelsUrl("https://api.x.com/v1/") == "https://api.x.com/v1/models",
                 "queen models: 追加 /models");
+
+            Program.Check(QueenClient.ChatUrl("https://api.commandcode.ai/provider/v1") ==
+                "https://api.commandcode.ai/provider/v1/chat/completions",
+                "queen chat: 基地址补全 chat/completions");
+            Program.Check(QueenClient.ChatUrl("https://api.x.com/v1/chat/completions/") ==
+                "https://api.x.com/v1/chat/completions", "queen chat: 完整地址不重复追加");
+            Program.Check(QueenClient.ChatUrl("https://api.x.com/v1/") ==
+                "https://api.x.com/v1/chat/completions", "queen chat: 尾斜杠归一");
+            Program.Check(QueenClient.ChatUrl("  ") == "", "queen chat: 空地址");
+            Program.Check(QueenClient.ModelsUrl("https://api.commandcode.ai/provider/v1") ==
+                "https://api.commandcode.ai/provider/v1/models",
+                "queen models: 基地址补全 models");
         }
     }
 }

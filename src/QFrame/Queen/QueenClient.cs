@@ -22,6 +22,16 @@ namespace QFrame.Queen
 
     public sealed class QueenClient
     {
+        static QueenClient()
+        {
+            // build.ps1 compiles with csc.exe without a TargetFramework
+            // attribute, so .NET Framework falls back to the legacy default
+            // (Ssl3|Tls) instead of the OS defaults. Modern endpoints reject
+            // that handshake with "未能创建 SSL/TLS 安全通道", so opt into
+            // TLS 1.2 explicitly (keeps any stronger bit already enabled).
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        }
+
         private HttpWebRequest _request;
         private volatile bool _cancelRequested;
 
@@ -52,7 +62,7 @@ namespace QFrame.Queen
                 string error = null;
                 try
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(settings.QueenApiUrl);
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ChatUrl(settings.QueenApiUrl));
                     req.Method = "POST";
                     req.ContentType = "application/json";
                     req.Timeout = 180000;
@@ -197,6 +207,24 @@ namespace QFrame.Queen
                     if (onLoaded != null) onLoaded(models == null ? new List<string>() : models);
                 }
             });
+        }
+
+        /// <summary>
+        /// Normalizes the configured API address to the chat completions
+        /// endpoint. Users may paste either the OpenAI-compatible base URL
+        /// (e.g. https://host/provider/v1) or the full endpoint; only the
+        /// base form gets /chat/completions appended.
+        /// </summary>
+        public static string ChatUrl(string apiUrl)
+        {
+            if (apiUrl == null) return "";
+            string url = apiUrl.Trim().TrimEnd('/');
+            if (url.Length == 0) return "";
+            if (url.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+                return url;
+            // Leave URLs carrying their own query string untouched.
+            if (url.IndexOf('?') >= 0) return url;
+            return url + "/chat/completions";
         }
 
         public static string ModelsUrl(string chatUrl)

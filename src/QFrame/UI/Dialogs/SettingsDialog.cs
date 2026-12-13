@@ -162,8 +162,10 @@ namespace QFrame.UI
                 _model.SelectedIndex = 0;
             _model.SetBounds(88, 88, 200, 24);
             Label note = new Label();
-            note.Text = "Queen 使用 OpenAI 兼容的 Chat Completions 接口。\r\n填写地址与 Key 后，点击\"加载\"可获取可用模型列表。";
-            note.SetBounds(12, 126, 420, 40);
+            note.Text = "Queen 使用 OpenAI 兼容的 Chat Completions 接口。\r\n"
+                + "API 地址可填 …/v1 等基地址（自动补全 /chat/completions）。\r\n"
+                + "填写 Key 后点击\"加载\"可获取可用模型列表。";
+            note.SetBounds(12, 126, 420, 60);
             pgAi.Controls.AddRange(new Control[] { l6, _apiUrl, _btnLoadModels, _loadStatus,
                 l7, _apiKey, l8, _model, note });
 
@@ -212,7 +214,8 @@ namespace QFrame.UI
                             _model.Items.Add(models[i]);
                         int idx = _model.Items.IndexOf(keep);
                         if (idx >= 0) _model.SelectedIndex = idx;
-                        else { _model.Text = keep; _loadStatus.Text = "已加载 " + models.Count + " 个模型"; }
+                        else _model.Text = keep;
+                        _loadStatus.Text = "已加载 " + models.Count + " 个模型";
                     });
                 },
                 delegate(string err)
